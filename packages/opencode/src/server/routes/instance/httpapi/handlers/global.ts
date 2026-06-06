@@ -11,17 +11,24 @@ import * as Stream from "effect/Stream"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import * as Sse from "effect/unstable/encoding/Sse"
+import { parseLastEventId, SSEReplayBuffer, type StoredSseEvent } from "@/server/sse-replay"
 import { RootHttpApi } from "../api"
 import { GlobalUpgradeInput } from "../groups/global"
 
 const log = Log.create({ service: "server" })
 
-function eventData(data: unknown): Sse.Event {
+const globalReplay = new SSEReplayBuffer<GlobalBusEvent>()
+
+GlobalBus.on("event", (event) => {
+  globalReplay.publish(event)
+})
+
+function eventData(event: { id?: number; data: unknown }): Sse.Event {
   return {
     _tag: "Event",
     event: "message",
-    id: undefined,
-    data: JSON.stringify(data),
+    id: event.id === undefined ? undefined : String(event.id),
+    data: JSON.stringify(event.data),
   }
 }
 
@@ -33,37 +40,49 @@ function parseBody(body: string) {
   }
 }
 
-function eventResponse() {
-  log.info("global event connected")
-  const events = Stream.callback<GlobalBusEvent>((queue) => {
-    const handler = (event: GlobalBusEvent) => Queue.offerUnsafe(queue, event)
-    return Effect.acquireRelease(
-      Effect.sync(() => GlobalBus.on("event", handler)),
-      () => Effect.sync(() => GlobalBus.off("event", handler)),
+function eventResponse(request: HttpServerRequest.HttpServerRequest) {
+  return Effect.gen(function* () {
+    log.info("global event connected")
+    const lastEventID = parseLastEventId(request.headers["last-event-id"])
+    const live = yield* Queue.unbounded<StoredSseEvent<GlobalBusEvent>>()
+    const unsubscribe = globalReplay.subscribe((event) => Queue.offerUnsafe(live, event))
+    yield* Effect.addFinalizer(() => Effect.sync(unsubscribe))
+
+    const replay = globalReplay.eventsAfter(lastEventID)
+    const replayLastID = replay.at(-1)?.id ?? lastEventID
+    if (replay.length > 0) log.info("global event replay", { lastEventID, replayed: replay.length })
+
+    const events = Stream.fromIterable(replay).pipe(
+      Stream.concat(Stream.fromQueue(live).pipe(Stream.filter((event) => event.id > replayLastID))),
+    )
+    const heartbeat = Stream.tick("10 seconds").pipe(
+      Stream.drop(1),
+      Stream.map(() => ({ data: { payload: { id: EventV2.ID.create(), type: "server.heartbeat", properties: {} } } })),
+    )
+
+    return HttpServerResponse.stream(
+      Stream.make({ data: { payload: { id: EventV2.ID.create(), type: "server.connected", properties: {} } } }).pipe(
+        Stream.concat(
+          events.pipe(
+            Stream.map((event) => ({ id: event.id, data: event.data })),
+            Stream.merge(heartbeat, { haltStrategy: "left" }),
+          ),
+        ),
+        Stream.map(eventData),
+        Stream.pipeThroughChannel(Sse.encode()),
+        Stream.encodeText,
+        Stream.ensuring(Effect.sync(() => log.info("global event disconnected"))),
+      ),
+      {
+        contentType: "text/event-stream",
+        headers: {
+          "Cache-Control": "no-cache, no-transform",
+          "X-Accel-Buffering": "no",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
     )
   })
-  const heartbeat = Stream.tick("10 seconds").pipe(
-    Stream.drop(1),
-    Stream.map(() => ({ payload: { id: EventV2.ID.create(), type: "server.heartbeat", properties: {} } })),
-  )
-
-  return HttpServerResponse.stream(
-    Stream.make({ payload: { id: EventV2.ID.create(), type: "server.connected", properties: {} } }).pipe(
-      Stream.concat(events.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }))),
-      Stream.map(eventData),
-      Stream.pipeThroughChannel(Sse.encode()),
-      Stream.encodeText,
-      Stream.ensuring(Effect.sync(() => log.info("global event disconnected"))),
-    ),
-    {
-      contentType: "text/event-stream",
-      headers: {
-        "Cache-Control": "no-cache, no-transform",
-        "X-Accel-Buffering": "no",
-        "X-Content-Type-Options": "nosniff",
-      },
-    },
-  )
 }
 
 export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handlers) =>
@@ -76,8 +95,8 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
       return { healthy: true as const, version: InstallationVersion }
     })
 
-    const event = Effect.fn("GlobalHttpApi.event")(function* () {
-      return eventResponse()
+    const event = Effect.fn("GlobalHttpApi.event")(function* (ctx: { request: HttpServerRequest.HttpServerRequest }) {
+      return yield* eventResponse(ctx.request)
     })
 
     const configGet = Effect.fn("GlobalHttpApi.configGet")(function* () {
