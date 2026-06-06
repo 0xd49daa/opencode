@@ -313,9 +313,11 @@ export default function Page() {
     return project?.name || getFilename(project?.worktree ?? directory)
   })
   const pageTitle = createMemo(() => {
+    const status = params.id ? sync.data.session_status[params.id]?.type : undefined
+    const prefix = composer.blocked() ? "[!]" : status && status !== "idle" ? "[...]" : "[done]"
     const title = sessionTitle(info()?.title)
-    if (title) return `${projectName()} · ${title} · OpenCode`
-    return `${projectName()} · OpenCode`
+    if (title) return `${prefix} ${projectName()} · ${title} · OpenCode`
+    return `${prefix} ${projectName()} · OpenCode`
   })
   const isChildSession = createMemo(() => !!info()?.parentID)
   const diffs = createMemo(() => (params.id ? list(sync.data.session_diff[params.id]) : []))
