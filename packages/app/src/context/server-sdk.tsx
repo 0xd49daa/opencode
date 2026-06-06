@@ -21,6 +21,20 @@ export function resumeStreamAfterPageShow(event: PageTransitionEvent, start: () 
   start()
 }
 
+const RESUME_RESYNC_AFTER_MS = 1_000
+
+type ResumeReason = "pageshow" | "visibilitychange"
+
+export function shouldResyncAfterVisibility(input: {
+  hiddenAt: number | undefined
+  lastEventAt: number
+  now: number
+  heartbeatTimeout: number
+}) {
+  if (input.hiddenAt !== undefined && input.now - input.hiddenAt >= RESUME_RESYNC_AFTER_MS) return true
+  return input.now - input.lastEventAt >= input.heartbeatTimeout
+}
+
 export function createServerSdkContext(server: ServerConnection.Any, scope: ServerScope) {
   const platform = usePlatform()
   const abort = new AbortController()
@@ -43,6 +57,9 @@ export function createServerSdkContext(server: ServerConnection.Any, scope: Serv
   })
   const emitter = createGlobalEmitter<{
     [key: string]: Event
+  }>()
+  const resyncEmitter = createGlobalEmitter<{
+    resync: { reason: ResumeReason }
   }>()
 
   type Queued = { directory: string; payload: Event }
@@ -122,6 +139,13 @@ export function createServerSdkContext(server: ServerConnection.Any, scope: Serv
     if (!heartbeat) return
     clearTimeout(heartbeat)
     heartbeat = undefined
+  }
+
+  const recover = (reason: ResumeReason) => {
+    if (abort.signal.aborted) return
+    resyncEmitter.emit("resync", { reason })
+    void start()
+    attempt?.abort()
   }
 
   const start = () => {
@@ -219,14 +243,27 @@ export function createServerSdkContext(server: ServerConnection.Any, scope: Serv
     clearHeartbeat()
   }
 
+  let hiddenAt: number | undefined
+
   onMount(() => {
     makeEventListener(window, "pagehide", stop)
-    makeEventListener(window, "pageshow", (event) => resumeStreamAfterPageShow(event, start))
+    makeEventListener(window, "pageshow", (event) => resumeStreamAfterPageShow(event, () => recover("pageshow")))
     makeEventListener(document, "visibilitychange", () => {
+      const now = Date.now()
+      if (document.visibilityState === "hidden") {
+        hiddenAt = now
+        return
+      }
       if (document.visibilityState !== "visible") return
-      if (!started) return
-      if (Date.now() - lastEventAt < HEARTBEAT_TIMEOUT_MS) return
-      attempt?.abort()
+      const shouldRecover = shouldResyncAfterVisibility({
+        hiddenAt,
+        lastEventAt,
+        now,
+        heartbeatTimeout: HEARTBEAT_TIMEOUT_MS,
+      })
+      hiddenAt = undefined
+      if (!shouldRecover) return
+      recover("visibilitychange")
     })
   })
 
@@ -249,6 +286,9 @@ export function createServerSdkContext(server: ServerConnection.Any, scope: Serv
     event: {
       on: emitter.on.bind(emitter),
       listen: emitter.listen.bind(emitter),
+      onResync(listener: (event: { reason: ResumeReason }) => void) {
+        return resyncEmitter.on("resync", listener)
+      },
       start,
     },
     createClient(opts: Omit<Parameters<typeof createSdkForServer>[0], "server" | "fetch">) {

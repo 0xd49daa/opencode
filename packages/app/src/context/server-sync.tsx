@@ -247,6 +247,15 @@ export function createServerSyncContextInner(_serverSDK?: ServerSDK) {
     },
   })
 
+  const refreshOpenDirectories = () => {
+    Object.keys(children.children).forEach((directory) => queue.push(directory))
+  }
+
+  const resync = () => {
+    queue.refresh()
+    refreshOpenDirectories()
+  }
+
   async function loadSessions(directory: string) {
     const key = directoryKey(directory)
     const pending = sessionLoads.get(key)
@@ -382,9 +391,7 @@ export function createServerSyncContextInner(_serverSDK?: ServerSDK) {
       })
       if (event.type === "server.connected" || event.type === "global.disposed") {
         if (recent) return
-        for (const directory of Object.keys(children.children)) {
-          queue.push(directory)
-        }
+        refreshOpenDirectories()
       }
       return
     }
@@ -408,6 +415,7 @@ export function createServerSyncContextInner(_serverSDK?: ServerSDK) {
   })
 
   onCleanup(unsub)
+  onCleanup(serverSDK.event.onResync(resync))
   onCleanup(() => {
     queue.dispose()
   })
