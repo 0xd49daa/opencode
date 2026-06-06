@@ -1,4 +1,6 @@
 import type { Project, UserMessage } from "@opencode-ai/sdk/v2"
+import { getFilename } from "@opencode-ai/core/util/path"
+import { Title } from "@solidjs/meta"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { createQuery, skipToken, useMutation, useQueryClient } from "@tanstack/solid-query"
 import {
@@ -63,11 +65,13 @@ import { useSessionCommands } from "@/pages/session/use-session-commands"
 import { useSessionHashScroll } from "@/pages/session/use-session-hash-scroll"
 import { shouldUseV2NewSessionPage } from "@/pages/session/new-session-layout"
 import { Identifier } from "@/utils/id"
+import { decode64 } from "@/utils/base64"
 import { diffs as list } from "@/utils/diffs"
 import { Persist, persisted } from "@/utils/persist"
 import { extractPromptFromParts } from "@/utils/prompt"
 import { same } from "@/utils/same"
 import { formatServerError } from "@/utils/server-errors"
+import { sessionTitle } from "@/utils/session-title"
 import { useUsageExceededDialogs } from "./session/usage-exceeded-dialogs"
 
 const emptyUserMessages: UserMessage[] = []
@@ -302,6 +306,17 @@ export default function Page() {
   }
 
   const info = createMemo(() => (params.id ? sync.session.get(params.id) : undefined))
+  const projectDirectory = createMemo(() => decode64(params.dir) ?? "")
+  const projectName = createMemo(() => {
+    const directory = projectDirectory()
+    const project = layout.projects.list().find((p) => p.worktree === directory || p.sandboxes?.includes(directory))
+    return project?.name || getFilename(project?.worktree ?? directory)
+  })
+  const pageTitle = createMemo(() => {
+    const title = sessionTitle(info()?.title)
+    if (title) return `${projectName()} · ${title} · OpenCode`
+    return `${projectName()} · OpenCode`
+  })
   const isChildSession = createMemo(() => !!info()?.parentID)
   const diffs = createMemo(() => (params.id ? list(sync.data.session_diff[params.id]) : []))
   const canReview = createMemo(() => !!sync.project)
@@ -1710,6 +1725,7 @@ export default function Page() {
 
   return (
     <div class="relative size-full overflow-hidden flex flex-col">
+      <Title>{pageTitle()}</Title>
       {sessionSync() ?? ""}
       <SessionHeader />
       <div
