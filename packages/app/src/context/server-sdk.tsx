@@ -31,7 +31,7 @@ export function shouldResyncAfterVisibility(input: {
   now: number
   heartbeatTimeout: number
 }) {
-  if (input.hiddenAt !== undefined && input.now - input.hiddenAt >= RESUME_RESYNC_AFTER_MS) return true
+  if (input.hiddenAt !== undefined && input.now - input.hiddenAt > RESUME_RESYNC_AFTER_MS) return true
   return input.now - input.lastEventAt >= input.heartbeatTimeout
 }
 
